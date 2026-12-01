@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+#
+# genimg — generate an image from a text prompt using Cloudflare Workers AI.
+#
+# Usage:
+#   genimg "a prompt" [out.jpg] [steps] [model]
+#
+# Examples:
+#   genimg "a red maple on a misty lake at dawn"
+#   genimg "isometric cozy bookshop, pastel palette" shop.jpg 8
+#
+# Config:
+#   CLOUDFLARE_ACCOUNT_ID  (required) your Cloudflare account id
+#   CLOUDFLARE_API_TOKEN   (optional) token with the "Workers AI : Read"
+#                          permission. Omit it where an egress proxy injects
+#                          the Authorization header for api.cloudflare.com.
+#
+# Free tier: 10,000 neurons/day (~170 images). Only "@cf/..." models count
+# against it; partner models (flux-2-pro, seedream, recraft, ...) bill per
+# image in USD. See https://developers.cloudflare.com/workers-ai/platform/pricing/
+#
+# Notes: flux-1-schnell caps steps at 8 and returns a 1024x1024 JPEG,
+# base64-encoded in .result.image.
+
+set -euo pipefail
+
+PROMPT="${1:?usage: genimg \"prompt\" [out.jpg] [steps] [model]}"
+OUT="${2:-image.jpg}"
+STEPS="${3:-8}"
+MODEL="${4:-@cf/black-forest-labs/flux-1-schnell}"
+
+if [[ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]]; then
+  cat >&2 <<'MSG'
+error: CLOUDFLARE_ACCOUNT_ID is not set.
+
+Find it at dash.cloudflare.com (it appears in the URL), or under
+Workers & Pages -> Account ID. It is an identifier, not a secret.
+
+  export CLOUDFLARE_ACCOUNT_ID=...
+MSG
+  exit 2
+fi
+
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+
+# Build the request body with correct JSON escaping.
+python3 -I -c 'import json,sys;print(json.dumps({"prompt":sys.argv[1],"steps":int(sys.argv[2])}))' \
+  "$PROMPT" "$STEPS" > "$TMP/req.json"
+
+AUTH=()
+[[ -n "${CLOUDFLARE_API_TOKEN:-}" ]] && AUTH=(-H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}")
+
+CODE="$(curl -sS -X POST \
+  -H "Content-Type: application/json" \
+  "${AUTH[@]+"${AUTH[@]}"}" \
+  --data-binary @"$TMP/req.json" \
+  "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/run/${MODEL}" \
+  -o "$TMP/resp.json" -w '%{http_code}')"
+
+OUT="$OUT" python3 -I - "$TMP/resp.json" "$CODE" <<'PY'
+import base64, json, os, sys
+
+resp_path, code = sys.argv[1], sys.argv[2]
+try:
+    d = json.load(open(resp_path))
+except (json.JSONDecodeError, OSError) as e:
+    sys.exit(f"error: unreadable response (HTTP {code}): {e}")
+
+if not d.get("success"):
+    errs = d.get("errors") or d
+    sys.exit(f"error: generation failed (HTTP {code}): {json.dumps(errs)[:300]}")
+
+b64 = (d.get("result") or {}).get("image")
+if not b64:
+    sys.exit(f"error: no image in response (HTTP {code}): {json.dumps(d)[:300]}")
+
+out = os.environ["OUT"]
+data = base64.b64decode(b64)
+with open(out, "wb") as f:
+    f.write(data)
+print(f"wrote {out} ({len(data):,} bytes)")
+PY
